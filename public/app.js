@@ -3,7 +3,7 @@
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-const state = { user: null, clients: [], invoices: [], dash: null, filter: 'all', q: '', authMode: 'login' };
+const state = { user: null, clients: [], invoices: [], dash: null, filter: 'all', q: '', authMode: 'login', admin: null };
 
 // ---------- helpers ----------
 const money = (c, compact = false) =>
@@ -49,28 +49,36 @@ async function loadAll() {
 const refresh = async () => { await loadAll(); renderView(); updateNavCount(); };
 
 // ---------- routing ----------
-const routes = { dashboard: viewDashboard, invoices: viewInvoices, clients: viewClients, settings: viewSettings };
-const currentRoute = () => { const r = location.hash.replace('#/', '') || 'dashboard'; return routes[r] ? r : 'dashboard'; };
-window.addEventListener('hashchange', () => { if (state.user) { renderView(); highlightNav(); } });
+const routes = { dashboard: viewDashboard, invoices: viewInvoices, clients: viewClients, settings: viewSettings, admin: viewAdmin };
+const currentRoute = () => {
+  const r = location.hash.replace('#/', '') || 'dashboard';
+  if (r === 'admin' && !state.user?.is_admin) return 'dashboard';
+  return routes[r] ? r : 'dashboard';
+};
+window.addEventListener('hashchange', () => { if (state.user) { renderView(); highlightNav(); if (currentRoute() === 'admin') loadAdmin(); } });
 
 async function boot() {
+  if (location.hash === '#/signup') state.authMode = 'signup';
   try { state.user = (await api('GET', '/me')).user; await loadAll(); } catch { state.user = null; }
   render();
+  if (state.user && currentRoute() === 'admin') loadAdmin();
 }
+window.addEventListener('hashchange', () => { if (!state.user) { state.authMode = location.hash === '#/signup' ? 'signup' : 'login'; renderAuth(); } });
 
 function render() {
   if (!state.user) return renderAuth();
   $('#root').innerHTML = `
   <div class="shell">
     <aside class="side">
-      <div class="logo"><i>&#10003;</i> NudgePay</div>
+      <a class="logo" href="/" title="Back to the website" style="text-decoration:none;color:inherit"><i>&#10003;</i> NudgePay</a>
       <nav class="nav">
         <a href="#/dashboard" data-r="dashboard">&#9632; Dashboard</a>
         <a href="#/invoices" data-r="invoices">&#9776; Invoices <span class="count" id="navcount" hidden></span></a>
         <a href="#/clients" data-r="clients">&#9679; Clients</a>
         <a href="#/settings" data-r="settings">&#9881; Settings</a>
+        ${state.user.is_admin ? '<a href="#/admin" data-r="admin">&#9733; Admin</a>' : ''}
       </nav>
-      <div class="who"><b>${esc(state.user.name)}</b><span class="muted">${esc(state.user.business || state.user.email)}</span><br><button class="btn sm ghost" data-act="logout">Log out</button></div>
+      <div class="who"><b>${esc(state.user.name)}${state.user.is_admin ? ' <span class="badge blue">admin</span>' : ''}</b><span class="muted">${esc(state.user.business || state.user.email)}</span><br><button class="btn sm ghost" data-act="logout">Log out</button></div>
     </aside>
     <main class="main" id="view"></main>
   </div>`;
@@ -90,7 +98,7 @@ function renderAuth() {
   $('#root').innerHTML = `
   <div class="auth">
     <section class="auth-hero">
-      <div class="logo"><i>&#10003;</i> NudgePay</div>
+      <a class="logo" href="/" style="text-decoration:none;color:inherit"><i>&#10003;</i> NudgePay</a>
       <h1>Get paid faster, without the awkward emails.</h1>
       <p>Track every invoice, nudge the right client at the right time in the right tone, and see your cash flow before it happens.</p>
       <ul>
@@ -102,6 +110,7 @@ function renderAuth() {
     </section>
     <section class="auth-form-wrap">
       <div class="auth-card">
+        <p class="small" style="margin:0 0 1rem"><a href="/">&larr; Back to home</a></p>
         <h2>${signup ? 'Create your account' : 'Welcome back'}</h2>
         <p class="muted" style="margin:0">${signup ? 'Free to try. No credit card.' : 'Log in to see who owes you money.'}</p>
         <div class="tabs" role="tablist"><button type="button" class="${signup ? '' : 'on'}" data-mode="login">Log in</button><button type="button" class="${signup ? 'on' : ''}" data-mode="signup">Sign up</button></div>
@@ -347,6 +356,36 @@ forms.deleteaccount = guard(async (form) => {
   closeModal(); state.user = null; state.authMode = 'signup'; render(); toast('Your account has been deleted');
 });
 
+// ---------- admin ----------
+async function loadAdmin() {
+  try {
+    const [stats, users] = await Promise.all([api('GET', '/admin/stats'), api('GET', '/admin/users')]);
+    state.admin = { stats: stats, users: users.users };
+    if (currentRoute() === 'admin') renderView();
+  } catch (e) { toast(e.message, true); }
+}
+function viewAdmin() {
+  const a = state.admin;
+  if (!a) return '<div class="page-head"><h1>Admin</h1></div><div class="card empty">Loading...</div>';
+  const s = a.stats, card = (k, v, d) => `<div class="card stat"><div class="k">${k}</div><div class="v">${v}</div><div class="d">${d}</div></div>`;
+  return `<div class="page-head"><div><h1>Admin</h1><span class="muted">Everything across all accounts</span></div><div class="actions"><button class="btn" data-act="admin-refresh">Refresh</button></div></div>
+  <div class="stats">
+    ${card('Users', s.users, `${s.new_users_7d} new in 7 days &middot; ${s.admins} admin${s.admins === 1 ? '' : 's'}`)}
+    ${card('Invoices', s.invoices, `${s.clients} clients &middot; ${s.reminders} reminders logged`)}
+    ${card('Tracked value', money(s.tracked_cents, true), 'all invoices ever added')}
+    ${card('Outstanding', money(s.outstanding_cents, true), `${money(s.collected_cents, true)} collected`)}
+  </div>
+  <section class="card" style="padding:.4rem .6rem"><div class="tablewrap"><table>
+    <thead><tr><th>User</th><th>Business</th><th>Joined</th><th class="right">Invoices</th><th class="right">Outstanding</th><th>Role</th><th></th></tr></thead><tbody>
+    ${a.users.map((u) => { const me = u.id === state.user.id; return `<tr>
+      <td><b>${esc(u.name)}</b>${me ? ' <span class="badge grey">you</span>' : ''}<div class="sub">${esc(u.email)}</div></td>
+      <td>${esc(u.business || '-')}</td><td class="nowrap">${esc(u.created_at.slice(0, 10))}</td>
+      <td class="right">${u.invoice_count}</td><td class="right">${money(u.outstanding_cents)}</td>
+      <td>${u.is_admin ? '<span class="badge blue">Admin</span>' : '<span class="badge grey">User</span>'}</td>
+      <td><div class="acts"><button class="btn sm" data-act="admin-toggle" data-id="${u.id}">${u.is_admin ? 'Remove admin' : 'Make admin'}</button>${me ? '' : `<button class="btn sm ghost danger" data-act="admin-delete" data-id="${u.id}" title="Delete user">&#10005;</button>`}</div></td></tr>`; }).join('')}
+    </tbody></table></div></section>`;
+}
+
 // ---------- import ----------
 function importDialog() {
   openModal(`<h2>Import invoices from CSV</h2><form data-form="import"><div class="err" hidden role="alert"></div>
@@ -380,6 +419,18 @@ const actions = {
   'new-client': () => clientForm(),
   'edit-client': (el) => clientForm(byId(state.clients, el.dataset.id)),
   'del-client': async (el) => { const c = byId(state.clients, el.dataset.id); if (confirm(`Delete client ${c.name}?`)) { await api('DELETE', `/clients/${c.id}`); await refresh(); toast('Client deleted'); } },
+  'admin-refresh': () => loadAdmin(),
+  'admin-toggle': async (el) => {
+    const u = byId(state.admin.users, el.dataset.id);
+    await api('POST', `/admin/users/${u.id}/admin`, { is_admin: !u.is_admin });
+    if (u.id === state.user.id) { state.user = (await api('GET', '/me')).user; render(); }
+    await loadAdmin(); toast(u.is_admin ? `${u.name} is no longer an admin` : `${u.name} is now an admin`);
+  },
+  'admin-delete': async (el) => {
+    const u = byId(state.admin.users, el.dataset.id);
+    if (!confirm(`Permanently delete ${u.name} (${u.email}) and all of their ${u.invoice_count} invoice(s)? This can't be undone.`)) return;
+    await api('DELETE', `/admin/users/${u.id}`); await loadAdmin(); toast('User deleted');
+  },
   import: () => importDialog(),
   demo: async () => { await api('POST', '/demo'); await refresh(); toast('Sample data loaded - explore!'); },
   'copy-reminder': async () => { const f = $('form[data-form=reminder]'); await navigator.clipboard.writeText(`Subject: ${f.subject.value}\n\n${f.body.value}`); toast('Copied to clipboard'); },
@@ -389,7 +440,7 @@ const actions = {
 
 document.addEventListener('click', guard(async (e) => {
   const mode = e.target.closest('[data-mode]');
-  if (mode) { state.authMode = mode.dataset.mode; return renderAuth(); }
+  if (mode) { state.authMode = mode.dataset.mode; history.replaceState(null, '', '#/' + state.authMode); return renderAuth(); }
   const flt = e.target.closest('[data-filter]');
   if (flt) { state.filter = flt.dataset.filter; if (currentRoute() !== 'invoices') location.hash = '#/invoices'; else renderView(); return; }
   const el = e.target.closest('[data-act]');

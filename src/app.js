@@ -77,7 +77,7 @@ export function createApp(db, { publicDir = resolve('public') } = {}) {
   };
   const publicUser = (u) => ({
     id: u.id, email: u.email, name: u.name, business: u.business, currency: u.currency,
-    late_fee_pct: u.late_fee_pct, payment_instructions: u.payment_instructions,
+    late_fee_pct: u.late_fee_pct, payment_instructions: u.payment_instructions, is_admin: !!u.is_admin,
   });
   const startSession = (ctx, userId) => {
     const s = createSession(db, userId);
@@ -142,8 +142,66 @@ export function createApp(db, { publicDir = resolve('public') } = {}) {
   route('DELETE', '/api/me', (ctx) => {
     const u = db.prepare('SELECT * FROM users WHERE id = ?').get(ctx.user.id);
     if (!verifyPassword(String(ctx.body.password || ''), u.pw)) throw new HttpError(403, 'Password is incorrect.');
-    db.prepare('DELETE FROM users WHERE id = ?').run(u.id); // cascades to everything
+    if (u.is_admin && adminCount() <= 1) throw new HttpError(409, 'You are the only admin. Make someone else an admin first.');
+    removeUser(u.id);
     ctx.setCookie = cookieHeader('', 0, ctx.secure);
+    return { ok: true };
+  });
+
+  // ======================= admin =======================
+  const adminCount = () => db.prepare('SELECT COUNT(*) AS n FROM users WHERE is_admin = 1').get().n;
+  // invoices must go before clients (invoices.client_id is RESTRICT), the rest cascades from the user row
+  const removeUser = (userId) => tx(db, () => {
+    db.prepare('DELETE FROM invoices WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+  });
+  const adminOnly = (ctx) => { if (!ctx.user.is_admin) throw new HttpError(403, 'Admins only.'); };
+
+  route('GET', '/api/admin/stats', (ctx) => {
+    adminOnly(ctx);
+    const one = (sql) => db.prepare(sql).get();
+    return {
+      users: one('SELECT COUNT(*) AS n FROM users').n,
+      admins: adminCount(),
+      new_users_7d: one("SELECT COUNT(*) AS n FROM users WHERE created_at >= datetime('now', '-7 days')").n,
+      clients: one('SELECT COUNT(*) AS n FROM clients').n,
+      invoices: one('SELECT COUNT(*) AS n FROM invoices').n,
+      reminders: one('SELECT COUNT(*) AS n FROM reminders').n,
+      tracked_cents: one('SELECT COALESCE(SUM(amount_cents), 0) AS n FROM invoices').n,
+      outstanding_cents: one('SELECT COALESCE(SUM(amount_cents), 0) AS n FROM invoices WHERE paid_date IS NULL').n,
+      collected_cents: one('SELECT COALESCE(SUM(amount_cents), 0) AS n FROM invoices WHERE paid_date IS NOT NULL').n,
+    };
+  });
+
+  route('GET', '/api/admin/users', (ctx) => {
+    adminOnly(ctx);
+    return {
+      users: db.prepare(`
+        SELECT u.id, u.email, u.name, u.business, u.is_admin, u.created_at,
+          (SELECT COUNT(*) FROM invoices i WHERE i.user_id = u.id) AS invoice_count,
+          (SELECT COUNT(*) FROM clients c WHERE c.user_id = u.id) AS client_count,
+          (SELECT COALESCE(SUM(amount_cents), 0) FROM invoices i WHERE i.user_id = u.id AND i.paid_date IS NULL) AS outstanding_cents
+        FROM users u ORDER BY u.created_at DESC, u.id DESC`).all().map((u) => ({ ...u, is_admin: !!u.is_admin })),
+    };
+  });
+
+  route('POST', '/api/admin/users/:id/admin', (ctx) => {
+    adminOnly(ctx);
+    const target = db.prepare('SELECT * FROM users WHERE id = ?').get(id(ctx.params.id));
+    if (!target) throw new HttpError(404, 'User not found.');
+    const make = ctx.body.is_admin === true;
+    if (!make && target.is_admin && adminCount() <= 1) throw new HttpError(409, 'There must always be at least one admin.');
+    db.prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(make ? 1 : 0, target.id);
+    return { ok: true };
+  });
+
+  route('DELETE', '/api/admin/users/:id', (ctx) => {
+    adminOnly(ctx);
+    const target = db.prepare('SELECT * FROM users WHERE id = ?').get(id(ctx.params.id));
+    if (!target) throw new HttpError(404, 'User not found.');
+    if (target.id === ctx.user.id) throw new HttpError(400, 'Use Settings to delete your own account.');
+    if (target.is_admin && adminCount() <= 1) throw new HttpError(409, 'There must always be at least one admin.');
+    removeUser(target.id);
     return { ok: true };
   });
 
@@ -372,7 +430,7 @@ ${paid ? '' : inv.client_claims_paid ? '' : `<button id="claim" class="btn prima
   };
 
   async function serveStatic(pathname, res) {
-    const rel = pathname === '/' ? '/index.html' : pathname;
+    const rel = pathname === '/' ? '/index.html' : pathname === '/app' ? '/app.html' : pathname;
     const file = normalize(join(publicDir, rel));
     if (file !== publicDir && !file.startsWith(publicDir + sep)) throw new HttpError(404, 'Not found.');
     try {

@@ -6,6 +6,15 @@ NudgePay is a lightweight invoice-chasing tool for freelancers and small busines
 
 > Status: working prototype (v0.1). Zero runtime dependencies, runs on a laptop, costs nothing to host.
 
+## Pages
+
+| URL | What |
+|---|---|
+| `/` | Marketing landing page (nav with Log in / Sign up, features, pricing, FAQ) |
+| `/app` | The app: login, sign up, dashboard, invoices, clients, settings, admin |
+| `/app#/login`, `/app#/signup` | Deep links used by the landing page buttons |
+| `/p/<token>` | Public client pay page |
+
 ## Features
 
 **Core**
@@ -13,6 +22,7 @@ NudgePay is a lightweight invoice-chasing tool for freelancers and small busines
 - Clients and invoices with full create / edit / delete, mark paid / reopen
 - Dashboard: outstanding, overdue, collected in the last 30 days, average days-to-get-paid
 - CSV import and export
+- **Admin panel** (`/app#/admin`, admins only): platform stats, all users, grant/revoke admin, delete users
 
 **The bits that make it different**
 - **Escalating reminder writer** - gentle -> friendly -> firm -> final notice, auto-picked from how late the invoice is. Editable before sending. Includes your payment instructions and accrued late fees.
@@ -32,10 +42,17 @@ Requires **Node.js 22.13+** (uses the built-in `node:sqlite`; no `npm install` n
 ```bash
 git clone <this repo> && cd nudgepay
 npm start            # http://localhost:3000
-npm test             # 13 API tests
+npm test             # 16 API tests
 ```
 
-Environment variables: `PORT` (3000), `HOST` (127.0.0.1; use 0.0.0.0 to expose), `DB_PATH` (data/nudgepay.db), `COOKIE_SECURE=1` (force Secure cookies behind HTTPS), `NUDGEPAY_TODAY=YYYY-MM-DD` (pin "today" for demos).
+### Create an admin account
+
+```bash
+npm run create-admin -- you@example.com 'a-long-password' 'Your Name'
+```
+Run it again for an existing email to promote that account and reset its password. For hosted deploys you can instead set `ADMIN_EMAIL` and `ADMIN_PASSWORD` and the server will create/refresh that admin on startup. There is always at least one admin: the last one can't be demoted or deleted.
+
+Environment variables: `PORT` (3000), `HOST` (127.0.0.1; use 0.0.0.0 to expose), `DB_PATH` (data/nudgepay.db), `ADMIN_EMAIL` / `ADMIN_PASSWORD` (bootstrap an admin), `COOKIE_SECURE=1` (force Secure cookies behind HTTPS), `NUDGEPAY_TODAY=YYYY-MM-DD` (pin "today" for demos).
 
 ## How it's built
 
@@ -53,8 +70,11 @@ src/app.js           routes, validation, request pipeline
 src/auth.js          scrypt password hashing, sessions, rate limiter
 src/insights.js      lateness, late fees, reliability score, forecast, chase list
 src/reminders.js     the four reminder tones
+src/admin.js         admin bootstrap (used by the CLI script and server start)
 src/csv.js, demo.js  import/export, sample data
-public/              the app UI + client pay page
+scripts/             create-admin CLI
+public/index.html    landing page (landing.css / landing.js)
+public/app.html      the app shell (app.js / style.css); pay.js = client pay page
 ```
 
 ## Security notes

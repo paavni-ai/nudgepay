@@ -7,10 +7,11 @@ import { addDays } from '../src/util.js';
 
 process.env.NUDGEPAY_TODAY = '2026-06-15';
 const TODAY = '2026-06-15';
-let server, base;
+let server, base, db;
 
 before(async () => {
-  server = createServer(createApp(openDb(':memory:'), { publicDir: new URL('../public', import.meta.url).pathname }));
+  db = openDb(':memory:');
+  server = createServer(createApp(db, { publicDir: new URL('../public', import.meta.url).pathname }));
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${server.address().port}`;
 });
@@ -275,10 +276,71 @@ test('client deletion blocked while invoices exist; settings + password change +
 });
 
 test('static serving: index served, path traversal blocked', async () => {
-  const idx = await fetch(base + '/');
-  assert.ok([200, 404].includes(idx.status));
+  assert.equal((await fetch(base + '/')).status, 200);
+  assert.equal((await fetch(base + '/app')).status, 200);
+  assert.equal((await fetch(base + '/landing.css')).status, 200);
   const trav = await fetch(base + '/..%2f..%2fpackage.json');
   assert.equal(trav.status, 404);
   const trav2 = await fetch(base + '/%2e%2e/package.json');
   assert.equal(trav2.status, 404);
+});
+
+test('admin: guarded endpoints, stats, user list, promote/demote, delete, last-admin protection', async () => {
+  const admin = await signedUp({ email: 'boss@example.com' });
+  const member = await signedUp({ email: 'member@example.com' });
+  const memberId = (await member.get('/api/me')).data.user.id;
+  const adminId = (await admin.get('/api/me')).data.user.id;
+  db.prepare('UPDATE users SET is_admin = 1 WHERE id = ?').run(adminId);
+
+  // regular users and anonymous visitors are shut out
+  assert.equal((await member.get('/api/admin/users')).status, 403);
+  assert.equal((await member.get('/api/admin/stats')).status, 403);
+  assert.equal((await member.del(`/api/admin/users/${adminId}`)).status, 403);
+  assert.equal((await member.post(`/api/admin/users/${memberId}/admin`, { is_admin: true })).status, 403);
+  assert.equal((await client().get('/api/admin/users')).status, 401);
+  assert.equal((await member.get('/api/me')).data.user.is_admin, false);
+  assert.equal((await admin.get('/api/me')).data.user.is_admin, true);
+
+  await member.post('/api/invoices', inv());
+  const stats = (await admin.get('/api/admin/stats')).data;
+  assert.ok(stats.users >= 2 && stats.invoices >= 1 && stats.tracked_cents >= 100000);
+  const users = (await admin.get('/api/admin/users')).data.users;
+  const row = users.find((u) => u.id === memberId);
+  assert.equal(row.invoice_count, 1);
+  assert.equal(row.email, 'member@example.com');
+  assert.ok(!('pw' in row), 'password hash never leaves the server');
+
+  // promote then demote
+  assert.equal((await admin.post(`/api/admin/users/${memberId}/admin`, { is_admin: true })).status, 200);
+  assert.equal((await member.get('/api/admin/stats')).status, 200);
+  assert.equal((await admin.post(`/api/admin/users/${memberId}/admin`, { is_admin: false })).status, 200);
+
+  // cannot delete yourself via admin; cannot remove the last admin
+  assert.equal((await admin.del(`/api/admin/users/${adminId}`)).status, 400);
+  db.prepare('UPDATE users SET is_admin = 0 WHERE is_admin = 1 AND id != ?').run(adminId);
+  assert.equal((await admin.post(`/api/admin/users/${adminId}/admin`, { is_admin: false })).status, 409);
+  assert.equal((await admin.del('/api/me', { password: 'correct horse' })).status, 409);
+
+  // deleting a user who owns invoices + clients works and removes everything
+  assert.equal((await admin.del(`/api/admin/users/${memberId}`)).status, 200);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM invoices WHERE user_id = ?').get(memberId).n, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM clients WHERE user_id = ?').get(memberId).n, 0);
+  assert.equal((await member.get('/api/me')).status, 401);
+  assert.equal((await admin.del('/api/admin/users/99999')).status, 404);
+});
+
+test('a normal user deleting their account with invoices and clients works', async () => {
+  const c = await signedUp({ email: 'bye@example.com' });
+  await c.post('/api/invoices', inv());
+  assert.equal((await c.del('/api/me', { password: 'correct horse' })).status, 200);
+});
+
+test('ensureAdmin creates, then promotes and resets password', async () => {
+  const { ensureAdmin } = await import('../src/admin.js');
+  assert.equal(ensureAdmin(db, 'root@example.com', 'a-long-password').created, true);
+  const c = client();
+  assert.equal((await c.post('/api/auth/login', { email: 'root@example.com', password: 'a-long-password' })).data.user.is_admin, true);
+  assert.equal(ensureAdmin(db, 'root@example.com', 'another-password').created, false);
+  assert.equal((await client().post('/api/auth/login', { email: 'root@example.com', password: 'a-long-password' })).status, 401);
+  assert.throws(() => ensureAdmin(db, 'root@example.com', 'short'));
 });

@@ -50,7 +50,7 @@ export function createSession(db, userId) {
 export function getSessionUser(db, token) {
   if (!token) return null;
   const row = db.prepare(`
-    SELECT u.id, u.email, u.name, u.business, u.currency, u.late_fee_pct, u.payment_instructions, s.expires_at
+    SELECT u.id, u.email, u.name, u.business, u.currency, u.late_fee_pct, u.payment_instructions, u.is_admin, s.expires_at
     FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`).get(sha(token));
   if (!row) return null;
   if (row.expires_at < Date.now()) {
